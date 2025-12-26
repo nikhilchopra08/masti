@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gesture-Controlled 3D Globe</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            width: 100vw;
+            height: 100vh;
+            overflow: hidden;
+            background: #0a0a0a;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        }
+
+        #canvas-container {
+            width: 100%;
+            height: 100%;
+            position: relative;
+        }
+
+        #message {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #fff;
+            font-size: 18px;
+            text-align: center;
+            padding: 30px;
+            background: rgba(20, 20, 20, 0.8);
+            border-radius: 12px;
+            max-width: 400px;
+            z-index: 10;
+        }
+
+        #video {
+            position: absolute;
+            bottom: 20px;
+            left: 20px;
+            width: 320px;
+            height: 240px;
+            border-radius: 12px;
+            border: 2px solid rgba(74, 158, 255, 0.5);
+            z-index: 100;
+            transform: scaleX(-1);
+        }
+
+        #overlay-canvas {
+            position: absolute;
+            bottom: 20px;
+            left: 20px;
+            width: 320px;
+            height: 240px;
+            border-radius: 12px;
+            z-index: 101;
+            pointer-events: none;
+            transform: scaleX(-1);
+        }
+
+        .fade-out {
+            opacity: 0;
+            transition: opacity 0.5s ease-out;
+        }
+    </style>
+</head>
+
+<body>
+    <div id="canvas-container"></div>
+    <div id="message">Initializing camera...</div>
+    <video id="video" autoplay playsinline></video>
+    <canvas id="overlay-canvas" width="320" height="240"></canvas>
+
+    <script src="https://cdn.jsdelivr.net/npm/three@0.158.0/build/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+
+    <script>
+        const container = document.getElementById('canvas-container');
+        const messageEl = document.getElementById('message');
+        const video = document.getElementById('video');
+        const overlayCanvas = document.getElementById('overlay-canvas');
+        const overlayCtx = overlayCanvas.getContext('2d');
+
+        let scene, camera, renderer, particleSystem;
+        let particles, particlePositions, particleVelocities;
+        let currentRotationX = 0;
+        let currentRotationY = 0;
+        let targetRotationX = 0;
+        let targetRotationY = 0;
+        let lastRotationY = 0;
+        let currentZoom = 5;
+        let targetZoom = 5;
+        let dispersionFactor = 0;
+        let currentGlobeColor = new THREE.Color(0x4a9eff);
+        let targetGlobeColor = new THREE.Color(0x4a9eff);
+
+        const PARTICLE_COUNT = 8000;
+        const GLOBE_RADIUS = 1;
+
+        const COLOR_BLUE = new THREE.Color(0x4a9eff);
+        const COLOR_RED = new THREE.Color(0xff4a4a);
+        const COLOR_GREEN = new THREE.Color(0x4aff4a);
+
+        const colors = [
+            new THREE.Color(0x4a9eff),
+            new THREE.Color(0xff4a9e),
+            new THREE.Color(0x9eff4a),
+            new THREE.Color(0xffaa4a),
+            new THREE.Color(0xaa4aff)
+        ];
+
+        let handData = {
+            hands: [],
+            timestamp: 0
+        };
+
+        function initThreeJS() {
+            scene = new THREE.Scene();
+
+            camera = new THREE.PerspectiveCamera(
+                75,
+                window.innerWidth / window.innerHeight,
+                0.1,
+                1000
+            );
+            camera.position.z = currentZoom;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            container.appendChild(renderer.domElement);
+
+            const geometry = new THREE.BufferGeometry();
+            particles = new Float32Array(PARTICLE_COUNT * 3);
+            particlePositions = new Float32Array(PARTICLE_COUNT * 3);
+            particleVelocities = new Float32Array(PARTICLE_COUNT * 3);
+
+            const goldenRatio = (1 + Math.sqrt(5)) / 2;
+            const angleIncrement = Math.PI * 2 * goldenRatio;
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const t = i / PARTICLE_COUNT;
+                const inclination = Math.acos(1 - 2 * t);
+                const azimuth = angleIncrement * i;
+
+                const x = GLOBE_RADIUS * Math.sin(inclination) * Math.cos(azimuth);
+                const y = GLOBE_RADIUS * Math.sin(inclination) * Math.sin(azimuth);
+                const z = GLOBE_RADIUS * Math.cos(inclination);
+
+                const idx = i * 3;
+                particles[idx] = x;
+                particles[idx + 1] = y;
+                particles[idx + 2] = z;
+
+                particlePositions[idx] = x;
+                particlePositions[idx + 1] = y;
+                particlePositions[idx + 2] = z;
+
+                const length = Math.sqrt(x * x + y * y + z * z);
+                particleVelocities[idx] = (x / length) * (0.5 + Math.random() * 1.5);
+                particleVelocities[idx + 1] = (y / length) * (0.5 + Math.random() * 1.5);
+                particleVelocities[idx + 2] = (z / length) * (0.5 + Math.random() * 1.5);
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(particles, 3));
+
+            const material = new THREE.PointsMaterial({
+                color: COLOR_BLUE,
+                size: 0.02,
+                sizeAttenuation: true,
+                transparent: true,
+                opacity: 0.8,
+                blending: THREE.AdditiveBlending
+            });
+
+            particleSystem = new THREE.Points(geometry, material);
+            scene.add(particleSystem);
+
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.4);
+            scene.add(ambientLight);
+
+            const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
+            directionalLight.position.set(5, 3, 5);
+            scene.add(directionalLight);
+
+            const rimLight = new THREE.DirectionalLight(0x4a9eff, 0.3);
+            rimLight.position.set(-5, 0, -5);
+            scene.add(rimLight);
+
+            window.addEventListener('resize', onWindowResize);
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function smoothLerp(current, target, factor) {
+            return current + (target - current) * factor;
+        }
+
+        function getDistance(p1, p2) {
+            const dx = p1.x - p2.x;
+            const dy = p1.y - p2.y;
+            const dz = p1.z - p2.z;
+            return Math.sqrt(dx * dx + dy * dy + dz * dz);
+        }
+
+        function isPalmOpen(landmarks) {
+            const fingerTips = [8, 12, 16, 20];
+            const fingerBases = [6, 10, 14, 18];
+
+            let openCount = 0;
+            for (let i = 0; i < fingerTips.length; i++) {
+                const tipY = landmarks[fingerTips[i]].y;
+                const baseY = landmarks[fingerBases[i]].y;
+                if (tipY < baseY - 0.03) {
+                    openCount++;
+                }
+            }
+
+            const thumbTip = landmarks[4];
+            const thumbBase = landmarks[2];
+            if (Math.abs(thumbTip.x - thumbBase.x) > 0.05) {
+                openCount++;
+            }
+
+            return openCount >= 4;
+        }
+
+        function getPinchDistance(hand1, hand2) {
+            const thumb1 = hand1.landmarks[4];
+            const index1 = hand1.landmarks[8];
+            const thumb2 = hand2.landmarks[4];
+            const index2 = hand2.landmarks[8];
+
+            const center1 = {
+                x: (thumb1.x + index1.x) / 2,
+                y: (thumb1.y + index1.y) / 2,
+                z: (thumb1.z + index1.z) / 2
+            };
+
+            const center2 = {
+                x: (thumb2.x + index2.x) / 2,
+                y: (thumb2.y + index2.y) / 2,
+                z: (thumb2.z + index2.z) / 2
+            };
+
+            return getDistance(center1, center2);
+        }
+
+        let lastPinchDistance = null;
+        let lastHandPosition = null;
+        let gestureHistory = [];
+
+        function drawHandLandmarks(results) {
+            overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+
+            if (results.multiHandLandmarks) {
+                for (const landmarks of results.multiHandLandmarks) {
+                    for (let i = 0; i < landmarks.length; i++) {
+                        const x = landmarks[i].x * overlayCanvas.width;
+                        const y = landmarks[i].y * overlayCanvas.height;
+
+                        overlayCtx.beginPath();
+                        overlayCtx.arc(x, y, 4, 0, 2 * Math.PI);
+                        overlayCtx.fillStyle = '#4a9eff';
+                        overlayCtx.fill();
+                    }
+
+                    const connections = [
+                        [0, 1], [1, 2], [2, 3], [3, 4],
+                        [0, 5], [5, 6], [6, 7], [7, 8],
+                        [0, 9], [9, 10], [10, 11], [11, 12],
+                        [0, 13], [13, 14], [14, 15], [15, 16],
+                        [0, 17], [17, 18], [18, 19], [19, 20],
+                        [5, 9], [9, 13], [13, 17]
+                    ];
+
+                    overlayCtx.strokeStyle = 'rgba(74, 158, 255, 0.6)';
+                    overlayCtx.lineWidth = 2;
+                    for (const [start, end] of connections) {
+                        const x1 = landmarks[start].x * overlayCanvas.width;
+                        const y1 = landmarks[start].y * overlayCanvas.height;
+                        const x2 = landmarks[end].x * overlayCanvas.width;
+                        const y2 = landmarks[end].y * overlayCanvas.height;
+
+                        overlayCtx.beginPath();
+                        overlayCtx.moveTo(x1, y1);
+                        overlayCtx.lineTo(x2, y2);
+                        overlayCtx.stroke();
+                    }
+                }
+            }
+        }
+
+        let lastTwoHandCenter = null;
+        let lastOneHandState = null;
+
+        function processGestures(results) {
+            drawHandLandmarks(results);
+
+            const now = Date.now();
+            handData.hands = results.multiHandLandmarks || [];
+            handData.timestamp = now;
+
+            if (handData.hands.length >= 2) {
+                const hand1 = handData.hands[0];
+                const hand2 = handData.hands[1];
+                const isOpen1 = isPalmOpen(hand1);
+                const isOpen2 = isPalmOpen(hand2);
+
+                if (isOpen1 && isOpen2) {
+                    const wrist1 = hand1[0];
+                    const wrist2 = hand2[0];
+                    const centerX = (wrist1.x + wrist2.x) / 2;
+
+                    if (lastTwoHandCenter !== null) {
+                        const deltaX = (centerX - lastTwoHandCenter) * 8;
+                        targetRotationY += deltaX;
+                    }
+
+                    lastTwoHandCenter = centerX;
+                } else {
+                    lastTwoHandCenter = null;
+                }
+
+                lastOneHandState = null;
+
+            } else if (handData.hands.length === 1) {
+                const landmarks = handData.hands[0];
+                const isOpen = isPalmOpen(landmarks);
+
+                if (isOpen) {
+                    targetZoom += 0.15;
+                    targetZoom = Math.min(targetZoom, 10);
+                } else {
+                    targetZoom -= 0.15;
+                    targetZoom = Math.max(targetZoom, 2);
+                }
+
+                lastTwoHandCenter = null;
+            } else {
+                lastTwoHandCenter = null;
+                lastOneHandState = null;
+            }
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            currentRotationX = smoothLerp(currentRotationX, targetRotationX, 0.1);
+            currentRotationY = smoothLerp(currentRotationY, targetRotationY, 0.1);
+            currentZoom = smoothLerp(currentZoom, targetZoom, 0.12);
+
+            const rotationVelocity = currentRotationY - lastRotationY;
+            lastRotationY = currentRotationY;
+
+            if (Math.abs(rotationVelocity) > 0.001) {
+                if (rotationVelocity > 0) {
+                    targetGlobeColor = COLOR_RED;
+                } else {
+                    targetGlobeColor = COLOR_GREEN;
+                }
+            } else {
+                targetGlobeColor = COLOR_BLUE;
+            }
+
+            currentGlobeColor.r = smoothLerp(currentGlobeColor.r, targetGlobeColor.r, 0.1);
+            currentGlobeColor.g = smoothLerp(currentGlobeColor.g, targetGlobeColor.g, 0.1);
+            currentGlobeColor.b = smoothLerp(currentGlobeColor.b, targetGlobeColor.b, 0.1);
+
+            particleSystem.material.color.copy(currentGlobeColor);
+
+            const zoomNormalized = (currentZoom - 2) / (10 - 2);
+            const targetDispersion = 1 - zoomNormalized;
+            dispersionFactor = smoothLerp(dispersionFactor, targetDispersion, 0.05);
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const idx = i * 3;
+
+                const baseX = particlePositions[idx];
+                const baseY = particlePositions[idx + 1];
+                const baseZ = particlePositions[idx + 2];
+
+                const dispX = particleVelocities[idx] * dispersionFactor * 8;
+                const dispY = particleVelocities[idx + 1] * dispersionFactor * 8;
+                const dispZ = particleVelocities[idx + 2] * dispersionFactor * 8;
+
+                particles[idx] = baseX + dispX;
+                particles[idx + 1] = baseY + dispY;
+                particles[idx + 2] = baseZ + dispZ;
+            }
+
+            particleSystem.geometry.attributes.position.needsUpdate = true;
+            particleSystem.rotation.x = currentRotationX;
+            particleSystem.rotation.y = currentRotationY;
+            camera.position.z = currentZoom;
+
+            renderer.render(scene, camera);
+        }
+
+        async function initCamera() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: { facingMode: 'user', width: 640, height: 480 }
+                });
+                video.srcObject = stream;
+
+                await new Promise(resolve => {
+                    video.onloadedmetadata = resolve;
+                });
+
+                messageEl.textContent = 'Initializing hand tracking...';
+                initHandTracking();
+
+            } catch (error) {
+                messageEl.innerHTML = 'Camera access denied.<br>Please enable camera permissions and reload.';
+            }
+        }
+
+        function initHandTracking() {
+            const hands = new Hands({
+                locateFile: (file) => {
+                    return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+                }
+            });
+
+            hands.setOptions({
+                maxNumHands: 2,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.7,
+                minTrackingConfidence: 0.6
+            });
+
+            hands.onResults(processGestures);
+
+            const cameraInstance = new Camera(video, {
+                onFrame: async () => {
+                    await hands.send({ image: video });
+                },
+                width: 640,
+                height: 480
+            });
+
+            cameraInstance.start();
+
+            setTimeout(() => {
+                messageEl.classList.add('fade-out');
+                setTimeout(() => {
+                    messageEl.style.display = 'none';
+                }, 500);
+            }, 1500);
+        }
+
+        initThreeJS();
+        initCamera();
+        animate();
+    </script>
+</body>
+
+</html>
